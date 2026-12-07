@@ -1,0 +1,9 @@
+[Unit]
+Description=Remove orphaned completed Sonarr downloads blocked by Not an upgrade
+After=network-online.target
+
+[Service]
+Type=oneshot
+Environment=SONARR_URL=http://127.0.0.1:8989/api/v3
+Environment=SONARR_CONFIG_XML=/path/to/sonarr/config.xml
+ExecStart=/usr/bin/python3 /opt/sonarr-queue-resolver/sonarr_clean_non_upgrades.py

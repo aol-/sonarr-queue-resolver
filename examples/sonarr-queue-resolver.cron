@@ -1,0 +1,7 @@
+# Example crontab entries (edit paths to match your host)
+SONARR_URL=http://127.0.0.1:8989/api/v3
+SONARR_CONFIG_XML=/path/to/sonarr/config.xml
+SONARR_PATH_MAPS=/Media/=/srv/media/;/Downloads/complete/=/srv/downloads/complete/
+
+*/3 * * * * /usr/bin/python3 /opt/sonarr-queue-resolver/sonarr_queue_resolver.py >> /var/log/sonarr_queue_resolver.log 2>&1
+*/30 * * * * /usr/bin/python3 /opt/sonarr-queue-resolver/sonarr_clean_non_upgrades.py >> /var/log/sonarr_clean_non_upgrades.log 2>&1
