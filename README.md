@@ -1,4 +1,4 @@
-# Sonarr Queue Resolver (`v1.0.0`)
+# Sonarr Queue Resolver (`v1.1.0`)
 
 Zero-dependency Python 3 CLI and cron/systemd automation suite that safely unblocks Sonarr v3 completed downloads stuck in **Activity → Queue** (`release was matched to series by ID`, theatrical recap movies matched as full seasons, orphaned partial season packs, and non-upgrade leftovers) without sacrificing safety against wrong-show false imports.
 
@@ -10,16 +10,16 @@ Zero-dependency Python 3 CLI and cron/systemd automation suite that safely unblo
 
    The resolver inspects each blocked `downloadId` group across four conservative checks and takes one of three actions:
    - **`AUTO_IMPORT`**: Only when normalized title/alias matches, release year matches either the series premiere year or the matched episode air-date years with no cross-series library collision, any filename episode title matches Sonarr's episode title (with `Part N` normalization), `manualimport` reports zero rejections, and `ffprobe` confirms valid video streams and plausible runtime (`0.35×`–`3.0×` expected). Triggers `ManualImport` and cleans empty completed client entries once imported.
-   - **`WRONG_SHOW`**: When a clear contradiction exists (explicit episode-title mismatch such as `Pilot` vs `Who Do You Think You Are?`, regional suffix mismatch such as `US` vs `UK`, year matching a colliding series in the library, or a single theatrical recap/compilation movie matched to a multi-episode season pack). Removes the item (`removeFromClient=true&blocklist=true`) and triggers `EpisodeSearch` or `SeasonSearch`.
+   - **`WRONG_SHOW`**: When a clear contradiction exists (explicit episode-title mismatch such as `Pilot` vs `Who Do You Think You Are?`, regional suffix mismatch such as `US` vs `UK`, year matching a colliding series in the library, or a single theatrical recap movie / bonus extra file matched to a full multi-episode season — even without ID-only matching). Removes the item (`removeFromClient=true&blocklist=true`) and triggers `EpisodeSearch` or `SeasonSearch`.
    - **`AMBIGUOUS`**: Left untouched in the queue and logged once per state change so manual review stays easy without log spam.
 
-2. **Orphaned Partial Season Packs (`sonarr_queue_resolver.py`)**
-   When Sonarr partially imports episodes from a multi-episode release (`downloadFolderImported` in history) and later stalls in `importPending` with *"No files found are eligible for import in ..."* because the folder was deleted or only non-video / `Sample` leftovers (`<= 10 MB`) remain past `--orphan-min-age` (default `180s`):
-   - If **all** queued episodes already have `hasFile=True`: removes the queue/client entry with `blocklist=false` so valid releases are not needlessly blocklisted.
-   - If any queued episodes still lack files (`hasFile=False`): removes with `blocklist=true` and triggers `EpisodeSearch` / `SeasonSearch` for the missing episodes.
+2. **Dead `.par2`-Only Grabs & Orphaned Partial Packs (`sonarr_queue_resolver.py`)**
+   When Sonarr stalls in `importPending` with *"No files found are eligible for import in ..."*:
+   - **Partial packs after import**: if episodes already imported (`downloadFolderImported`) and the folder is gone or only non-video / `Sample` leftovers (`<= 10 MB`) remain past `--orphan-min-age` (default `180s`), removes with `blocklist=false` when all queued episodes already have files on disk or `blocklist=true` + re-search when missing episodes remain.
+   - **Dead `.par2`-only / non-video grabs**: if zero imports occurred, zero videos (`> 1 MB`) or pending archives exist, and `grabbed` is older than `--dead-grab-min-age` (default `3600s`), blocklists, removes leftover junk, and triggers re-search. Safely skips temporary NAS/SMB mount errors (`OSError`) without crashing.
 
 3. **Non-Upgrade Queue Cleaner (`sonarr_clean_non_upgrades.py`)**
-   Removes orphaned completed downloads grouped by `downloadId` where every remaining record is blocked solely by *"Not an upgrade for existing episode file"* (`removeFromClient=true&blocklist=false`).
+   Removes orphaned completed downloads grouped by `downloadId` where every remaining record is blocked solely by *"Not an upgrade for existing episode file"* or *"Not a quality revision upgrade for existing episode file"* (`hasFile=True` on all queued episodes; `removeFromClient=true&blocklist=false`).
 
 ## Requirements
 
@@ -61,6 +61,7 @@ SONARR_API_KEY="your-api-key" \
 | `--state-file` | `SONARR_RESOLVER_STATE` | `~/.local/state/sonarr-queue-resolver/state.json` | Persistent state file to avoid duplicate log entries |
 | `--lock-file` | `SONARR_RESOLVER_LOCK` | `<tmp>/sonarr_queue_resolver.lock` | `flock` lock file preventing overlapping runs |
 | `--orphan-min-age` | `SONARR_ORPHAN_MIN_AGE` | `180` | Seconds after last `downloadFolderImported` before cleaning empty/junk packs |
+| `--dead-grab-min-age` | `SONARR_DEAD_GRAB_MIN_AGE` | `3600` | Seconds after `grabbed` before cleaning `.par2`/non-video dead grabs |
 | `--dry-run` | — | `false` | Inspect and log planned actions without mutating queue or disk |
 
 ## Automation Examples

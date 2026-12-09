@@ -18,11 +18,15 @@ class FakeClient:
         history_map: dict[str, dict] | None = None,
         queue_records: list[dict] | None = None,
         series_list: list[dict] | None = None,
+        episode_map: dict[int, list[dict]] | None = None,
+        mi_map: dict[str, list[dict]] | None = None,
     ) -> None:
         self.parse_map = parse_map
         self.history_map = history_map or {}
         self.queue_records = queue_records or []
         self.series_list = series_list or []
+        self.episode_map = episode_map or {}
+        self.mi_map = mi_map or {}
         self.deleted: list[str] = []
         self.posted: list[tuple[str, dict]] = []
 
@@ -33,6 +37,12 @@ class FakeClient:
         if path.startswith("/history?downloadId="):
             dl_id = urllib.parse.unquote(path.split("downloadId=", 1)[1])
             return self.history_map.get(dl_id, {"records": []})
+        if path.startswith("/episode?seriesId="):
+            sid = int(path.split("seriesId=", 1)[1])
+            return self.episode_map.get(sid, [])
+        if path.startswith("/manualimport?downloadId="):
+            dl_part = path.split("downloadId=", 1)[1].split("&", 1)[0]
+            return self.mi_map.get(urllib.parse.unquote(dl_part), [])
         if path.startswith("/queue"):
             return {"records": self.queue_records}
         if path == "/series":
@@ -352,6 +362,111 @@ class ResolverTests(unittest.TestCase):
         finally:
             os.environ.clear()
             os.environ.update(old_env)
+
+    def test_single_file_extras_without_id_match_blocklists_via_run(self) -> None:
+        rm = {"id": 44, "title": "Rick and Morty", "year": 2013, "runtime": 22, "alternateTitles": []}
+        eps = [{"id": 16540 + i, "seasonNumber": 2, "episodeNumber": i + 1, "title": f"Ep {i+1}", "hasFile": False} for i in range(10)]
+        rel = "Rick and Morty S02 Extras Rick and Morty Season 2 Premiere Party 1080p-NTb"
+        mi = [{
+            "path": "/Media/downloads/complete/rm/extras.mkv",
+            "relativePath": "extras.mkv",
+            "name": rel,
+            "series": rm,
+            "seasonNumber": 2,
+            "episodes": eps,
+            "rejections": [{"reason": sqr.SINGLE_FILE_SEASON_MSG}],
+        }]
+        recs = [{
+            "id": 91 + i,
+            "downloadId": "dl-rm-extras",
+            "seriesId": 44,
+            "episodeId": eps[i]["id"],
+            "status": "completed",
+            "trackedDownloadState": "importPending",
+            "title": rel,
+            "episode": eps[i],
+            "statusMessages": [{"messages": [sqr.SINGLE_FILE_SEASON_MSG]}],
+        } for i in range(10)]
+        client = FakeClient({}, queue_records=recs, series_list=[rm], episode_map={44: eps}, mi_map={"dl-rm-extras": mi})
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rc = sqr.run(state_path=Path(tmpdir) / "state.json", client=client)
+        self.assertEqual(rc, 0)
+        self.assertEqual(client.deleted, ["/queue/91?removeFromClient=true&blocklist=true"])
+        self.assertEqual(client.posted, [("/command", {"name": "SeasonSearch", "seriesId": 44, "seasonNumber": 2})])
+
+    def test_dead_par2_only_download_cleaned_and_archives_preserved(self) -> None:
+        now = datetime.datetime(2026, 12, 9, 23, 0, 0, tzinfo=datetime.timezone.utc)
+        ng = {"id": 536, "title": "New Girl", "year": 2011, "runtime": 22, "alternateTitles": []}
+        with tempfile.TemporaryDirectory() as tmpdir:
+            host_root = Path(tmpdir) / "downloads"
+            par2_dir = host_root / "Dead.Par2.Show.S04E16"
+            par2_dir.mkdir(parents=True)
+            (par2_dir / "ep.vol01+02.par2").write_bytes(b"par2data")
+
+            rar_dir = host_root / "Pending.Rar.Show.S04E16"
+            rar_dir.mkdir(parents=True)
+            (rar_dir / "ep.part01.rar").write_bytes(b"rar")
+
+            path_maps = (("/Downloads/complete/", f"{host_root}/"),)
+            recs = [
+                {
+                    "id": 201,
+                    "downloadId": "dl-par2",
+                    "seriesId": 536,
+                    "episodeId": 70645,
+                    "status": "completed",
+                    "trackedDownloadState": "importPending",
+                    "title": "Dead.Par2.Show.S04E16",
+                    "outputPath": "/Downloads/complete/Dead.Par2.Show.S04E16",
+                    "episode": {"id": 70645, "seasonNumber": 4, "episodeNumber": 16, "hasFile": False},
+                    "statusMessages": [{"messages": [sqr.NO_FILES_ELIGIBLE_MSG]}],
+                },
+                {
+                    "id": 202,
+                    "downloadId": "dl-rar",
+                    "seriesId": 536,
+                    "episodeId": 70646,
+                    "status": "completed",
+                    "trackedDownloadState": "importPending",
+                    "title": "Pending.Rar.Show.S04E16",
+                    "outputPath": "/Downloads/complete/Pending.Rar.Show.S04E16",
+                    "episode": {"id": 70646, "seasonNumber": 4, "episodeNumber": 17, "hasFile": False},
+                    "statusMessages": [{"messages": [sqr.NO_FILES_ELIGIBLE_MSG]}],
+                },
+            ]
+            hist = {
+                "dl-par2": {"records": [{"eventType": "grabbed", "date": "2026-12-08T13:57:04Z"}]},
+                "dl-rar": {"records": [{"eventType": "grabbed", "date": "2026-12-08T13:57:04Z"}]},
+            }
+            client = FakeClient({}, history_map=hist, queue_records=recs, series_list=[ng])
+            rc = sqr.run(
+                path_maps=path_maps,
+                state_path=Path(tmpdir) / "state.json",
+                client=client,
+                now_utc=now,
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(client.deleted, ["/queue/201?removeFromClient=true&blocklist=true"])
+            self.assertEqual(client.posted, [("/command", {"name": "EpisodeSearch", "episodeIds": [70645]})])
+            self.assertFalse(par2_dir.exists())
+            self.assertTrue(rar_dir.exists())
+
+    def test_oserror_during_mount_outage_does_not_crash(self) -> None:
+        class BrokenPath:
+            def __init__(self, *_a, **_kw) -> None:
+                pass
+
+            def exists(self) -> bool:
+                raise OSError(112, "Host is down")
+
+        orig_path = sqr.Path
+        try:
+            sqr.Path = BrokenPath  # type: ignore[assignment]
+            ok, why = sqr.is_orphaned_partial_pack(FakeClient({}), "dl-any", "/Media/downloads/complete/X")
+            self.assertFalse(ok)
+            self.assertIn("inaccessible", why)
+        finally:
+            sqr.Path = orig_path  # type: ignore[assignment]
 
 
 if __name__ == "__main__":

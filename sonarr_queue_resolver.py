@@ -59,16 +59,25 @@ DEFAULT_LOCK_PATH = Path(
     )
 )
 DEFAULT_ORPHAN_MIN_AGE = int(os.environ.get("SONARR_ORPHAN_MIN_AGE", "180"))
+DEFAULT_DEAD_GRAB_MIN_AGE = int(os.environ.get("SONARR_DEAD_GRAB_MIN_AGE", "3600"))
 
 ID_MATCH_MSG = "release was matched to series by ID"
 NOT_UPGRADE_MSG = "Not an upgrade for existing episode file"
+NOT_REVISION_UPGRADE_MSG = "Not a quality revision upgrade for existing episode file"
 SINGLE_FILE_SEASON_MSG = "Single episode file contains all episodes in seasons"
 NO_FILES_ELIGIBLE_MSG = "No files found are eligible for import in"
 SERIES_MISMATCH_MSG = "Series title mismatch"
 
-RECAP_MOVIE_RE = re.compile(r"\b(?:gekijouban|theatrical|recap|compilation|movie)\b", re.I)
+RECAP_MOVIE_RE = re.compile(
+    r"\b(?:gekijouban|theatrical|recap|compilation|movie|extras?|bonus|featurette|"
+    r"premiere[ ._-]party|behind[ ._-]the[ ._-]scenes)\b",
+    re.I,
+)
 VIDEO_EXTS = {".mkv", ".mp4", ".m4v", ".avi", ".ts", ".mov", ".wmv"}
+ARCHIVE_EXTS = {".rar", ".zip", ".7z", ".tar", ".gz", ".bz2", ".xz", ".iso"}
+RAR_PART_RE = re.compile(r"\.(?:r\d{2,3}|part\d+\.rar)$", re.I)
 MIN_NON_SAMPLE_BYTES = 10 * 1024 * 1024
+MIN_DEAD_VIDEO_BYTES = 1 * 1024 * 1024
 SAMPLE_NAME_RE = re.compile(r"(?:^|[.\-_ \[])sample(?:[.\-_ \]]|$)", re.I)
 EPISODE_CODE_RE = re.compile(r"\bs\d{1,3}e\d{1,3}\b|\b\d{1,2}x\d{2,3}\b", re.I)
 
@@ -255,15 +264,12 @@ def find_non_sample_videos(
     min_bytes: int = MIN_NON_SAMPLE_BYTES,
 ) -> list[Path]:
     """Return non-sample video files larger than min_bytes under root."""
-    if not root.exists():
-        return []
-    if root.is_file():
-        candidates = [root]
-    else:
-        try:
-            candidates = [p for p in root.rglob("*") if p.is_file()]
-        except OSError:
+    try:
+        if not root.exists():
             return []
+        candidates = [root] if root.is_file() else [p for p in root.rglob("*") if p.is_file()]
+    except OSError:
+        return []
 
     found: list[Path] = []
     for p in candidates:
@@ -277,6 +283,62 @@ def find_non_sample_videos(
         except OSError:
             continue
     return found
+
+
+def has_pending_archives(root: Path) -> bool:
+    """Return True if root still contains unextracted archive files."""
+    try:
+        if not root.is_dir():
+            return False
+        for p in root.rglob("*"):
+            if not p.is_file():
+                continue
+            low = p.name.lower()
+            if p.suffix.lower() in ARCHIVE_EXTS or RAR_PART_RE.search(low):
+                return True
+    except OSError:
+        return True
+    return False
+
+
+def detect_single_file_season_mismatch(
+    series: dict[str, Any],
+    episodes: list[dict[str, Any]],
+    release_title: str,
+    mi_items: list[dict[str, Any]],
+    skip_probe: bool = False,
+    path_maps: Sequence[tuple[str, str]] = (),
+) -> tuple[bool, str]:
+    """Return True if manualimport is a single recap/extra file mapped to a full season."""
+    if len(mi_items) != 1:
+        return False, ""
+    only_item = mi_items[0]
+    rej_text = " ".join(r.get("reason", "") for r in (only_item.get("rejections") or []))
+    if SINGLE_FILE_SEASON_MSG not in rej_text:
+        return False, ""
+
+    season_num = only_item.get("seasonNumber")
+    if season_num is None and only_item.get("episodes"):
+        season_num = only_item["episodes"][0].get("seasonNumber")
+    season_eps = [
+        ep for ep in episodes
+        if season_num is not None and ep.get("seasonNumber") == season_num
+    ]
+    fname = only_item.get("name") or only_item.get("relativePath") or ""
+    is_non_ep_named = bool(RECAP_MOVIE_RE.search(release_title) or RECAP_MOVIE_RE.search(fname))
+    short_runtime = False
+    if not skip_probe:
+        ok, dur_sec, _ = probe_video(map_container_path(only_item["path"], path_maps))
+        series_runtime = int(series.get("runtime") or 0)
+        if ok and dur_sec > 0 and series_runtime > 0 and len(season_eps) >= 4:
+            expected_season_sec = len(season_eps) * series_runtime * 60
+            if dur_sec < 0.60 * expected_season_sec:
+                short_runtime = True
+    if (is_non_ep_named and len(season_eps) >= 3) or short_runtime:
+        return True, (
+            f"single file '{fname}' is a recap/compilation/extra rather than full season episodes"
+        )
+    return False, ""
 
 
 def extract_episode_title_from_tokens(release_tokens: str, release_group: str = "") -> str:
@@ -406,33 +468,16 @@ def evaluate_release(
             f"{it.get('relativePath')}: {[r.get('reason') for r in (it.get('rejections') or [])]}"
             for it in mi_items
         ]
-        # Detect theatrical recap/compilation movies mis-matched as multi-episode season packs
-        if len(mi_items) == 1:
-            only_item = mi_items[0]
-            rej_text = " ".join(r.get("reason", "") for r in (only_item.get("rejections") or []))
-            if SINGLE_FILE_SEASON_MSG in rej_text:
-                season_num = only_item.get("seasonNumber")
-                if season_num is None and only_item.get("episodes"):
-                    season_num = only_item["episodes"][0].get("seasonNumber")
-                season_eps = [
-                    ep for ep in episodes
-                    if season_num is not None and ep.get("seasonNumber") == season_num
-                ]
-                fname = only_item.get("name") or only_item.get("relativePath") or ""
-                is_movie_named = bool(RECAP_MOVIE_RE.search(release_title) or RECAP_MOVIE_RE.search(fname))
-                short_runtime = False
-                if not skip_probe:
-                    ok, dur_sec, _ = probe_video(map_container_path(only_item["path"], path_maps))
-                    series_runtime = int(series.get("runtime") or 0)
-                    # Recap movie covers <<60% of full season runtime.
-                    if ok and dur_sec > 0 and series_runtime > 0 and len(season_eps) >= 4:
-                        expected_season_sec = len(season_eps) * series_runtime * 60
-                        if dur_sec < 0.60 * expected_season_sec:
-                            short_runtime = True
-                if (is_movie_named and len(season_eps) >= 3) or short_runtime:
-                    return "WRONG_SHOW", (
-                        f"single file '{fname}' is a recap/compilation movie rather than full season episodes"
-                    ), []
+        is_recap_or_extra, mismatch_reason = detect_single_file_season_mismatch(
+            series=series,
+            episodes=episodes,
+            release_title=release_title,
+            mi_items=mi_items,
+            skip_probe=skip_probe,
+            path_maps=path_maps,
+        )
+        if is_recap_or_extra:
+            return "WRONG_SHOW", mismatch_reason, []
         return "AMBIGUOUS", f"no eligible manualimport items ({'; '.join(reasons[:3])})", []
 
     ep_by_id = {ep["id"]: ep for ep in episodes}
@@ -676,37 +721,59 @@ def is_orphaned_partial_pack(
     dl_id: str,
     output_path: str,
     min_age_seconds: int = DEFAULT_ORPHAN_MIN_AGE,
+    dead_grab_min_age: int = DEFAULT_DEAD_GRAB_MIN_AGE,
     now_utc: datetime.datetime | None = None,
     path_maps: Sequence[tuple[str, str]] = (),
 ) -> tuple[bool, str]:
-    """Return True if output_path is gone or has no non-sample videos after partial import."""
+    """Return True if output_path has no eligible videos after partial import or stale dead grab."""
     if not output_path:
         return False, "no outputPath"
     host_path = Path(map_container_path(output_path.rstrip("/"), path_maps))
-    if host_path.exists():
-        remaining_videos = find_non_sample_videos(host_path)
-        if remaining_videos:
-            return False, f"output path still contains {len(remaining_videos)} video file(s)"
-        folder_state = "leftover path has no non-sample videos >10MB"
-    else:
-        folder_state = "folder removed"
+    try:
+        path_exists = host_path.exists()
+    except OSError as exc:
+        return False, f"host path inaccessible ({exc})"
 
     hist = client.get(f"/history?downloadId={urllib.parse.quote(dl_id)}")
-    imports = [
-        r for r in (hist.get("records") or [])
-        if r.get("eventType") == "downloadFolderImported" and r.get("date")
-    ]
-    if not imports:
-        return False, "no prior downloadFolderImported event"
+    records = hist.get("records") or []
     now_dt = now_utc or datetime.datetime.now(datetime.timezone.utc)
-    latest = max(
-        datetime.datetime.fromisoformat(r["date"].replace("Z", "+00:00"))
-        for r in imports
-    )
-    age = (now_dt - latest).total_seconds()
-    if age < min_age_seconds:
-        return False, f"import too recent ({age:.0f}s)"
-    return True, f"{len(imports)} episode(s) already imported {age/60:.0f}m ago; {folder_state}"
+
+    imports = [r for r in records if r.get("eventType") == "downloadFolderImported" and r.get("date")]
+    if imports:
+        if path_exists:
+            remaining_videos = find_non_sample_videos(host_path, min_bytes=MIN_NON_SAMPLE_BYTES)
+            if remaining_videos:
+                return False, f"output path still contains {len(remaining_videos)} video file(s)"
+            folder_state = "leftover path has no non-sample videos >10MB"
+        else:
+            folder_state = "folder removed"
+        latest = max(
+            datetime.datetime.fromisoformat(r["date"].replace("Z", "+00:00"))
+            for r in imports
+        )
+        age = (now_dt - latest).total_seconds()
+        if age < min_age_seconds:
+            return False, f"import too recent ({age:.0f}s)"
+        return True, f"{len(imports)} episode(s) already imported {age/60:.0f}m ago; {folder_state}"
+
+    # Dead/par2-only completed download: zero imports, zero videos >1MB or archives, grabbed long ago.
+    if path_exists:
+        if find_non_sample_videos(host_path, min_bytes=MIN_DEAD_VIDEO_BYTES):
+            return False, "output path still contains video files"
+        if has_pending_archives(host_path):
+            return False, "output path still contains unextracted archives"
+        grabs = [r for r in records if r.get("eventType") == "grabbed" and r.get("date")]
+        if grabs:
+            latest_grab = max(
+                datetime.datetime.fromisoformat(r["date"].replace("Z", "+00:00"))
+                for r in grabs
+            )
+            grab_age = (now_dt - latest_grab).total_seconds()
+            if grab_age < dead_grab_min_age:
+                return False, f"grab too recent with no videos ({grab_age:.0f}s)"
+            return True, f"no videos/archives present {grab_age/60:.0f}m after grab; only non-video leftovers remain"
+
+    return False, "no prior downloadFolderImported event"
 
 
 def run(
@@ -717,6 +784,7 @@ def run(
     path_maps: Sequence[tuple[str, str]] = (),
     state_path: Path = DEFAULT_STATE_PATH,
     orphan_min_age: int = DEFAULT_ORPHAN_MIN_AGE,
+    dead_grab_min_age: int = DEFAULT_DEAD_GRAB_MIN_AGE,
     client: Any | None = None,
     now_utc: datetime.datetime | None = None,
 ) -> int:
@@ -735,6 +803,7 @@ def run(
 
     records = queue.get("records") or []
     blocked_groups: dict[str, list[dict[str, Any]]] = {}
+    single_file_groups: dict[str, list[dict[str, Any]]] = {}
     orphan_groups: dict[str, list[dict[str, Any]]] = {}
     mismatch_groups: dict[str, list[dict[str, Any]]] = {}
     for rec in records:
@@ -746,12 +815,14 @@ def run(
             continue
         if ID_MATCH_MSG in msgs:
             blocked_groups.setdefault(dl_id, []).append(rec)
+        elif SINGLE_FILE_SEASON_MSG in msgs:
+            single_file_groups.setdefault(dl_id, []).append(rec)
         elif rec.get("trackedDownloadState") == "importPending" and NO_FILES_ELIGIBLE_MSG in msgs:
             orphan_groups.setdefault(dl_id, []).append(rec)
         elif SERIES_MISMATCH_MSG in msgs and not rec.get("seriesId"):
             mismatch_groups.setdefault(dl_id, []).append(rec)
 
-    if not blocked_groups and not orphan_groups and not mismatch_groups:
+    if not blocked_groups and not single_file_groups and not orphan_groups and not mismatch_groups:
         if dry_run:
             log("No blocked or orphaned downloads found in queue.")
         return 0
@@ -762,7 +833,12 @@ def run(
     state = load_state(state_path)
     logged_state: dict[str, str] = state.setdefault("logged", {})
 
-    active_ids = set(blocked_groups.keys()) | set(orphan_groups.keys()) | set(mismatch_groups.keys())
+    active_ids = (
+        set(blocked_groups.keys())
+        | set(single_file_groups.keys())
+        | set(orphan_groups.keys())
+        | set(mismatch_groups.keys())
+    )
     for k in list(logged_state.keys()):
         if k not in active_ids:
             del logged_state[k]
@@ -845,6 +921,7 @@ def run(
             dl_id,
             first.get("outputPath") or "",
             min_age_seconds=orphan_min_age,
+            dead_grab_min_age=dead_grab_min_age,
             now_utc=now_utc,
             path_maps=path_maps,
         )
@@ -862,8 +939,15 @@ def run(
             out_path = (first.get("outputPath") or "").rstrip("/")
             if out_path:
                 host_dir = Path(map_container_path(out_path, path_maps))
-                if host_dir.is_dir() and len(host_dir.parts) >= 2 and not find_non_sample_videos(host_dir):
-                    shutil.rmtree(host_dir, ignore_errors=True)
+                try:
+                    if (
+                        host_dir.is_dir()
+                        and len(host_dir.parts) >= 2
+                        and not find_non_sample_videos(host_dir, min_bytes=MIN_DEAD_VIDEO_BYTES)
+                    ):
+                        shutil.rmtree(host_dir, ignore_errors=True)
+                except OSError:
+                    pass
             if blocklist and series_id and series_id in series_by_id:
                 trigger_research(client, series_id, recs)
             action_note = "triggered re-search" if blocklist else "no missing episodes (blocklist=false)"
@@ -871,6 +955,35 @@ def run(
             logged_state.pop(dl_id, None)
         except Exception as exc:
             log(f"ERROR cleaning partial pack [{dl_id}] '{first.get('title')}': {exc}")
+            exit_code = 1
+
+    for dl_id, recs in single_file_groups.items():
+        first = recs[0]
+        series_id = first.get("seriesId") or (first.get("series") or {}).get("id")
+        if not series_id or series_id not in series_by_id:
+            continue
+        series = series_by_id[series_id]
+        episodes = client.get(f"/episode?seriesId={series_id}")
+        mi_items = client.get(f"/manualimport?downloadId={urllib.parse.quote(dl_id)}&filterExistingFiles=true")
+        is_mismatch, mismatch_why = detect_single_file_season_mismatch(
+            series=series,
+            episodes=episodes,
+            release_title=first.get("title") or "",
+            mi_items=mi_items,
+            path_maps=path_maps,
+        )
+        if not is_mismatch:
+            continue
+        if dry_run:
+            log(f"DRY-RUN BLOCKLIST_SINGLE_FILE_MISMATCH [{dl_id}] '{first.get('title')}': {mismatch_why}")
+            continue
+        try:
+            client.delete(f"/queue/{first['id']}?removeFromClient=true&blocklist=true")
+            trigger_research(client, series_id, recs)
+            log(f"BLOCKLISTED single-file mismatch [{dl_id}] '{first.get('title')}': {mismatch_why}; triggered re-search")
+            logged_state.pop(dl_id, None)
+        except Exception as exc:
+            log(f"ERROR blocklisting single-file mismatch [{dl_id}] '{first.get('title')}': {exc}")
             exit_code = 1
 
     for dl_id, recs in mismatch_groups.items():
@@ -915,6 +1028,12 @@ def main() -> int:
         default=DEFAULT_ORPHAN_MIN_AGE,
         help="Minimum seconds after last downloadFolderImported before cleaning empty/junk packs (default: %(default)s)",
     )
+    parser.add_argument(
+        "--dead-grab-min-age",
+        type=int,
+        default=DEFAULT_DEAD_GRAB_MIN_AGE,
+        help="Minimum seconds after grab before cleaning par2/non-video downloads with zero video/archive files (default: %(default)s)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Inspect and log planned actions without mutating.")
     args = parser.parse_args()
 
@@ -936,6 +1055,7 @@ def main() -> int:
             path_maps=path_maps,
             state_path=args.state_file,
             orphan_min_age=args.orphan_min_age,
+            dead_grab_min_age=args.dead_grab_min_age,
         )
 
 

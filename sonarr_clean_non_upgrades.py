@@ -8,13 +8,25 @@ import sys
 import urllib.error
 
 from sonarr_queue_resolver import (
+    NOT_REVISION_UPGRADE_MSG,
     NOT_UPGRADE_MSG,
+    SINGLE_FILE_SEASON_MSG,
     SonarrClient,
     add_sonarr_connection_args,
     extract_queue_messages,
     log,
     resolve_connection,
 )
+
+
+def _is_cleanable_non_upgrade(rec: dict) -> bool:
+    """Return True when completed record is blocked only by non-upgrade/non-revision."""
+    if rec.get("status") != "completed":
+        return False
+    msgs = extract_queue_messages(rec)
+    if SINGLE_FILE_SEASON_MSG in msgs:
+        return False
+    return NOT_UPGRADE_MSG in msgs or NOT_REVISION_UPGRADE_MSG in msgs
 
 
 def main() -> int:
@@ -29,7 +41,7 @@ def main() -> int:
     client = SonarrClient(api_key=api_key, base_url=base_url)
 
     try:
-        q = client.get("/queue?includeUnknownSeriesItems=true&pageSize=200")
+        q = client.get("/queue?includeUnknownSeriesItems=true&includeEpisode=true&pageSize=200")
     except urllib.error.URLError:
         return 0
 
@@ -42,7 +54,7 @@ def main() -> int:
         if not recs:
             continue
         if not all(
-            rec.get("status") == "completed" and NOT_UPGRADE_MSG in extract_queue_messages(rec)
+            _is_cleanable_non_upgrade(rec) and bool((rec.get("episode") or {}).get("hasFile"))
             for rec in recs
         ):
             continue
