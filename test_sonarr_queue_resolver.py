@@ -2,11 +2,16 @@
 """Unit tests for sonarr_queue_resolver.py."""
 
 import datetime
+import io
+import json
 import os
 import tempfile
 import unittest
+import urllib.error
 import urllib.parse
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 import sonarr_queue_resolver as sqr
 
@@ -467,6 +472,280 @@ class ResolverTests(unittest.TestCase):
             self.assertIn("inaccessible", why)
         finally:
             sqr.Path = orig_path  # type: ignore[assignment]
+
+    def test_reason_classifier_categories(self) -> None:
+        self.assertEqual(
+            sqr.classify_queue_record(
+                {"status": "warning", "errorMessage": "The download is stalled with no connections"}
+            )["category"],
+            "stalled_no_connections",
+        )
+        self.assertTrue(
+            sqr.classify_queue_record(
+                {"status": "warning", "errorMessage": "The download is stalled with no connections"}
+            )["transient"]
+        )
+        self.assertEqual(
+            sqr.classify_queue_record(
+                {"status": "completed", "trackedDownloadState": "importBlocked", "errorMessage": "Archive is password protected"}
+            )["category"],
+            "unpack_or_archive_error",
+        )
+        self.assertEqual(
+            sqr.classify_queue_record(
+                {"status": "completed", "trackedDownloadState": "importBlocked", "errorMessage": "No space left on device"}
+            )["category"],
+            "disk_or_permission_error",
+        )
+        self.assertEqual(
+            sqr.classify_queue_record(
+                {"status": "completed", "statusMessages": [{"messages": [sqr.NOT_UPGRADE_MSG]}]}
+            )["category"],
+            "not_upgrade",
+        )
+        self.assertEqual(
+            sqr.classify_queue_record({"status": "downloading", "trackedDownloadStatus": "ok"})["category"],
+            "healthy",
+        )
+
+    def test_strike_tracking_decay_window_prevents_permanent_blocking(self) -> None:
+        strikes: dict[str, dict] = {}
+        t0 = 1_700_000_000.0
+        # 2 transient blips 5 minutes apart
+        s1 = sqr.record_strike(strikes, "dl-blip", "stalled_no_connections", "0 seeds", t0, decay_seconds=1800)
+        self.assertEqual(s1["count"], 1)
+        s2 = sqr.record_strike(strikes, "dl-blip", "stalled_no_connections", "0 seeds", t0 + 300, decay_seconds=1800)
+        self.assertEqual(s2["count"], 2)
+
+        # After 1 full decay window (30 min), strike count decays by 1 (2 -> 1)
+        decayed = sqr.decay_strikes(strikes, t0 + 300 + 1800, decay_seconds=1800)
+        self.assertEqual(decayed, 1)
+        self.assertEqual(strikes["dl-blip"]["count"], 1)
+
+        # After another decay window, strike count reaches 0 and entry is purged cleanly
+        decayed2 = sqr.decay_strikes(strikes, t0 + 300 + 3600, decay_seconds=1800)
+        self.assertEqual(decayed2, 1)
+        self.assertNotIn("dl-blip", strikes)
+
+    def test_dry_run_json_summary_and_stalled_strike_escalation(self) -> None:
+        series = {"id": 85, "title": "The Gilded Age", "year": 2022, "runtime": 55, "alternateTitles": []}
+        recs = [
+            {
+                "id": 301,
+                "downloadId": "dl-stalled",
+                "seriesId": 85,
+                "episodeId": 1001,
+                "status": "warning",
+                "trackedDownloadStatus": "warning",
+                "title": "The.Gilded.Age.S02E01.1080p",
+                "errorMessage": "The download is stalled with no connections",
+                "episode": {"id": 1001, "seasonNumber": 2, "episodeNumber": 1, "hasFile": False},
+                "statusMessages": [],
+            },
+            {
+                "id": 302,
+                "downloadId": "dl-pw",
+                "seriesId": 85,
+                "episodeId": 1002,
+                "status": "completed",
+                "trackedDownloadState": "importBlocked",
+                "title": "The.Gilded.Age.S02E02.1080p",
+                "errorMessage": "Unpack failed: password protected archive",
+                "episode": {"id": 1002, "seasonNumber": 2, "episodeNumber": 2, "hasFile": False},
+                "statusMessages": [],
+            },
+        ]
+        client = FakeClient({}, queue_records=recs, series_list=[series])
+        t0 = datetime.datetime(2026, 12, 10, 12, 0, 0, tzinfo=datetime.timezone.utc)
+
+        with tempfile.TemporaryDirectory() as td:
+            state_file = Path(td) / "state.json"
+            # Dry-run JSON summary emits pure parseable JSON without mutating queue or state
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = sqr.run(
+                    dry_run=True,
+                    json_output=True,
+                    state_path=state_file,
+                    client=client,
+                    now_utc=t0,
+                    strike_threshold=2,
+                    strike_decay_seconds=1800,
+                )
+            self.assertEqual(rc, 0)
+            rep = json.loads(buf.getvalue())
+            self.assertTrue(rep["dry_run"])
+            self.assertEqual(rep["counts_by_category"]["stalled_no_connections"], 1)
+            self.assertEqual(rep["counts_by_category"]["unpack_or_archive_error"], 1)
+            self.assertEqual(rep["counts_by_action"]["STRIKE_WAIT"], 1)
+            self.assertEqual(rep["counts_by_action"]["CLASSIFIED_ONLY"], 1)
+            self.assertEqual(client.deleted, [])
+            self.assertFalse(state_file.exists())
+
+            # Live run #1: strike 1/2 -> waits without blocklisting
+            rc1 = sqr.run(
+                dry_run=False,
+                state_path=state_file,
+                client=client,
+                now_utc=t0,
+                strike_threshold=2,
+                strike_decay_seconds=1800,
+                escalate_stalled=True,
+            )
+            self.assertEqual(rc1, 0)
+            self.assertEqual(client.deleted, [])
+
+            # Live run #2 within decay window: strike 2/2 -> escalates, blocklists & triggers re-search
+            rc2 = sqr.run(
+                dry_run=False,
+                state_path=state_file,
+                client=client,
+                now_utc=t0 + datetime.timedelta(minutes=5),
+                strike_threshold=2,
+                strike_decay_seconds=1800,
+                escalate_stalled=True,
+            )
+            self.assertEqual(rc2, 0)
+            self.assertEqual(client.deleted, ["/queue/301?removeFromClient=true&blocklist=true"])
+            self.assertEqual(client.posted, [("/command", {"name": "EpisodeSearch", "episodeIds": [1001]})])
+
+    def test_mixed_category_download_id_dedup_and_corrupt_strikes_recovery(self) -> None:
+        # Corrupt strike records must be pruned cleanly without crashing
+        corrupt_strikes: dict[str, dict] = {
+            "bad_count": {"count": "bad", "last_seen_ts": 1_700_000_000.0},
+            "bad_inf": {"count": 2, "last_seen_ts": float("-inf")},
+            "bad_nan": {"count": 2, "last_seen_ts": float("nan")},
+            "bad_bool": {"count": True, "last_seen_ts": 1_700_000_000.0},
+            "valid": {"count": 2, "last_seen_ts": 1_700_000_000.0, "decayed_total": "corrupt"},
+        }
+        decayed = sqr.decay_strikes(corrupt_strikes, 1_700_001_900.0, decay_seconds=1800)
+        self.assertEqual(decayed, 1)
+        self.assertEqual(set(corrupt_strikes.keys()), {"valid"})
+        self.assertEqual(corrupt_strikes["valid"]["count"], 1)
+        self.assertEqual(corrupt_strikes["valid"]["decayed_total"], 1)
+
+        # Single downloadId with both id_only_match AND stalled_no_connections is counted/handled ONCE
+        series = {"id": 85, "title": "The Gilded Age", "year": 2022, "runtime": 55, "alternateTitles": []}
+        recs = [
+            {
+                "id": 401,
+                "downloadId": "dl-mixed",
+                "seriesId": 85,
+                "status": "warning",
+                "errorMessage": "The download is stalled with no connections",
+                "title": "The.Gilded.Age.2023.S02E01.1080p",
+                "statusMessages": [],
+            },
+            {
+                "id": 402,
+                "downloadId": "dl-mixed",
+                "seriesId": 85,
+                "status": "completed",
+                "title": "The.Gilded.Age.2023.S02E01.1080p",
+                "statusMessages": [{"messages": [sqr.ID_MATCH_MSG]}],
+            },
+        ]
+        client = FakeClient({}, queue_records=recs, series_list=[series], episode_map={85: []}, mi_map={"dl-mixed": []})
+        with tempfile.TemporaryDirectory() as td:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = sqr.run(
+                    dry_run=True,
+                    json_output=True,
+                    state_path=Path(td) / "state.json",
+                    client=client,
+                )
+            self.assertEqual(rc, 0)
+            rep = json.loads(buf.getvalue())
+            self.assertEqual(rep["total_groups"], 1)
+            self.assertEqual(len(rep["items"]), 1)
+            self.assertEqual(rep["items"][0]["download_id"], "dl-mixed")
+            self.assertEqual(rep["items"][0]["category"], "id_only_match")
+            self.assertEqual(rep["items"][0]["record_count"], 2)
+            self.assertNotIn("stalled_no_connections", rep["counts_by_category"])
+
+    def test_delete_errors_recorded_in_json_and_cli_json_errors(self) -> None:
+        class DeleteFailClient(FakeClient):
+            def delete(self, path: str) -> dict:
+                raise urllib.error.HTTPError(
+                    f"http://sonarr/api/v3{path}", 500, "Server Error", {}, io.BytesIO(b"boom")
+                )
+
+        series = {"id": 50, "title": "Severance", "year": 2022, "runtime": 50, "alternateTitles": []}
+        recs = [
+            {
+                "id": 501,
+                "downloadId": "dl-wrong",
+                "seriesId": 50,
+                "status": "completed",
+                "title": "Wrong.Show.S01E01.1080p",
+                "statusMessages": [{"messages": [sqr.ID_MATCH_MSG]}],
+            },
+            {
+                "id": 502,
+                "downloadId": "dl-orphan",
+                "seriesId": 50,
+                "status": "completed",
+                "trackedDownloadState": "importPending",
+                "title": "Severance.S01.1080p",
+                "outputPath": "/Media/downloads/complete/orphan_empty",
+                "statusMessages": [{"messages": [sqr.NO_FILES_ELIGIBLE_MSG]}],
+                "episode": {"id": 900, "seasonNumber": 1, "episodeNumber": 1, "hasFile": False},
+            },
+        ]
+        now_dt = datetime.datetime(2026, 12, 10, 12, 0, 0, tzinfo=datetime.timezone.utc)
+        with tempfile.TemporaryDirectory() as td:
+            orphan_dir = Path(td) / "downloads" / "complete" / "orphan_empty"
+            orphan_dir.mkdir(parents=True)
+            client = DeleteFailClient(
+                parse_map={},
+                history_map={
+                    "dl-orphan": {
+                        "records": [{"eventType": "downloadFolderImported", "date": "2026-12-10T11:00:00Z"}]
+                    }
+                },
+                queue_records=recs,
+                series_list=[series],
+                episode_map={50: [{"id": 900, "seasonNumber": 1, "episodeNumber": 1, "title": "Good News"}]},
+                mi_map={"dl-wrong": []},
+            )
+            buf = io.StringIO()
+            with (
+                mock.patch.object(sqr, "evaluate_release", return_value=("WRONG_SHOW", "mismatched show", [])),
+                redirect_stdout(buf),
+            ):
+                rc = sqr.run(
+                    dry_run=False,
+                    json_output=True,
+                    state_path=Path(td) / "state.json",
+                    path_maps=(("/Media", td),),
+                    client=client,
+                    now_utc=now_dt,
+                )
+            self.assertEqual(rc, 1)
+            rep = json.loads(buf.getvalue())
+            self.assertFalse(rep["ok"])
+            self.assertEqual(rep["counts_by_action"].get("ERROR"), 2)
+            self.assertEqual({it["download_id"] for it in rep["items"]}, {"dl-wrong", "dl-orphan"})
+            self.assertTrue(all(it["action"] == "ERROR" for it in rep["items"]))
+
+            # CLI missing API key / bad --path-map / non-positive flags under --json emit clean JSON & exit 2
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith("SONARR_")}
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                for argv in (
+                    ["--dry-run", "--json"],
+                    ["--api-key", "k", "--path-map", "badmap", "--json"],
+                    ["--api-key", "k", "--strike-threshold", "0", "--json"],
+                    ["--api-key", "k", "--strike-decay-seconds", "0", "--json"],
+                    ["--api-key", "k", "--orphan-min-age", "0", "--json"],
+                ):
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        code = sqr.main(argv)
+                    self.assertEqual(code, 2, f"Expected exit 2 for {argv}")
+                    err_obj = json.loads(out.getvalue())
+                    self.assertFalse(err_obj["ok"])
+                    self.assertIn("error", err_obj)
 
 
 if __name__ == "__main__":

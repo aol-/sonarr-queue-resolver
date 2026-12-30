@@ -30,6 +30,7 @@ import argparse
 import datetime
 import fcntl
 import json
+import math
 import os
 import re
 import shutil
@@ -45,6 +46,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Sequence
 
+VERSION = "1.2.0"
 DEFAULT_SONARR_URL = "http://127.0.0.1:8989/api/v3"
 DEFAULT_STATE_PATH = Path(
     os.environ.get(
@@ -58,8 +60,21 @@ DEFAULT_LOCK_PATH = Path(
         str(Path(tempfile.gettempdir()) / "sonarr_queue_resolver.lock"),
     )
 )
-DEFAULT_ORPHAN_MIN_AGE = int(os.environ.get("SONARR_ORPHAN_MIN_AGE", "180"))
-DEFAULT_DEAD_GRAB_MIN_AGE = int(os.environ.get("SONARR_DEAD_GRAB_MIN_AGE", "3600"))
+def _env_int(name: str, default: int, min_val: int = 0) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return val if val >= min_val else default
+    except ValueError:
+        return default
+
+
+DEFAULT_ORPHAN_MIN_AGE = _env_int("SONARR_ORPHAN_MIN_AGE", 180, min_val=0)
+DEFAULT_DEAD_GRAB_MIN_AGE = _env_int("SONARR_DEAD_GRAB_MIN_AGE", 3600, min_val=0)
+DEFAULT_STRIKE_THRESHOLD = _env_int("SONARR_STRIKE_THRESHOLD", 3, min_val=1)
+DEFAULT_STRIKE_DECAY_SECONDS = _env_int("SONARR_STRIKE_DECAY_SECONDS", 1800, min_val=60)
 
 ID_MATCH_MSG = "release was matched to series by ID"
 NOT_UPGRADE_MSG = "Not an upgrade for existing episode file"
@@ -183,12 +198,210 @@ def parse_path_maps(specs: Sequence[str] | None = None) -> tuple[tuple[str, str]
 
 def extract_queue_messages(rec: dict[str, Any]) -> str:
     """Flatten statusMessages and errorMessage from a Sonarr queue record."""
-    msgs = " ".join(
-        m for sm in (rec.get("statusMessages") or []) for m in (sm.get("messages") or [])
-    )
+    parts: list[str] = []
+    for sm in rec.get("statusMessages") or []:
+        if not isinstance(sm, dict):
+            continue
+        title = str(sm.get("title") or "").strip()
+        msgs_list = [str(m).strip() for m in (sm.get("messages") or []) if m]
+        if msgs_list:
+            parts.extend(msgs_list)
+        elif title:
+            parts.append(title)
     if rec.get("errorMessage"):
-        msgs = f"{msgs} {rec['errorMessage']}".strip()
-    return msgs
+        parts.append(str(rec["errorMessage"]).strip())
+    return " ".join(p for p in parts if p).strip()
+
+
+_STALLED_TRANSIENT_RE = re.compile(
+    r"stalled|no\s+connections|metadata|0\s+seeds?|no\s+seeds?|indexer|timed?\s*out|"
+    r"temporary|connection\s+refused|could\s+not\s+connect|waiting\s+for",
+    re.I,
+)
+_UNPACK_ARCHIVE_RE = re.compile(
+    r"password|encrypted|unpack\s+failed|extract|corrupt\s+archive|par2|crc\s+failed|repair\s+failed",
+    re.I,
+)
+_DISK_PERM_RE = re.compile(
+    r"no\s+space\s+left|disk\s+full|not\s+enough\s+space|permission\s+denied|access\s+to\s+the\s+path.*denied",
+    re.I,
+)
+_SAMPLE_VIDEO_RE = re.compile(
+    r"sample\s+only|invalid\s+video|unsupported\s+extension|has\s+no\s+video|not\s+a\s+valid\s+video",
+    re.I,
+)
+
+
+def classify_queue_record(rec: dict[str, Any]) -> dict[str, Any]:
+    """Classify a Sonarr queue record into a structured stalled/import-blocked category."""
+    status = str(rec.get("status") or "").strip().lower()
+    td_status = str(rec.get("trackedDownloadStatus") or "").strip().lower()
+    td_state = str(rec.get("trackedDownloadState") or "").strip()
+    td_state_l = td_state.lower()
+    msgs = extract_queue_messages(rec)
+
+    if status == "completed" and ID_MATCH_MSG in msgs:
+        return {"category": "id_only_match", "severity": "actionable", "transient": False, "reason": ID_MATCH_MSG}
+    if status == "completed" and SINGLE_FILE_SEASON_MSG in msgs:
+        return {"category": "single_file_season", "severity": "actionable", "transient": False, "reason": SINGLE_FILE_SEASON_MSG}
+    if status == "completed" and td_state == "importPending" and NO_FILES_ELIGIBLE_MSG in msgs:
+        return {"category": "no_eligible_files", "severity": "actionable", "transient": False, "reason": NO_FILES_ELIGIBLE_MSG}
+    if status == "completed" and SERIES_MISMATCH_MSG in msgs and not rec.get("seriesId"):
+        return {"category": "series_mismatch", "severity": "blocked", "transient": False, "reason": SERIES_MISMATCH_MSG}
+    if status == "completed" and (NOT_UPGRADE_MSG in msgs or NOT_REVISION_UPGRADE_MSG in msgs):
+        return {"category": "not_upgrade", "severity": "info", "transient": False, "reason": msgs[:180]}
+    if _DISK_PERM_RE.search(msgs):
+        return {"category": "disk_or_permission_error", "severity": "blocked", "transient": False, "reason": msgs[:180]}
+    if _UNPACK_ARCHIVE_RE.search(msgs):
+        return {"category": "unpack_or_archive_error", "severity": "blocked", "transient": False, "reason": msgs[:180]}
+    if _SAMPLE_VIDEO_RE.search(msgs):
+        return {"category": "sample_or_invalid_video", "severity": "blocked", "transient": False, "reason": msgs[:180]}
+    if _STALLED_TRANSIENT_RE.search(msgs):
+        return {"category": "stalled_no_connections", "severity": "transient", "transient": True, "reason": msgs[:180]}
+    if status in ("warning", "delay", "paused") or td_state_l in ("downloadfailedpending",):
+        return {
+            "category": "stalled_download",
+            "severity": "transient",
+            "transient": True,
+            "reason": msgs[:180] or f"download status={status or td_state}",
+        }
+    if td_state_l in ("importblocked", "importfailed", "importpending") or td_status in ("warning", "error") or status == "failed":
+        return {
+            "category": "import_blocked_other",
+            "severity": "blocked",
+            "transient": False,
+            "reason": msgs[:180] or f"{status}/{td_state or td_status}",
+        }
+    return {"category": "healthy", "severity": "info", "transient": False, "reason": ""}
+
+
+_CATEGORY_PRIORITY: dict[str, int] = {
+    "id_only_match": 100,
+    "single_file_season": 95,
+    "no_eligible_files": 90,
+    "series_mismatch": 80,
+    "disk_or_permission_error": 75,
+    "unpack_or_archive_error": 70,
+    "sample_or_invalid_video": 65,
+    "import_blocked_other": 60,
+    "stalled_no_connections": 50,
+    "stalled_download": 40,
+    "not_upgrade": 20,
+    "healthy": 0,
+}
+
+
+def _pick_group_classification(
+    recs: Sequence[dict[str, Any]],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Classify all queue records for one downloadId and select the highest-priority issue."""
+    best_cls: dict[str, Any] = {"category": "healthy", "severity": "info", "transient": False, "reason": ""}
+    best_prio = -1
+    best_idx = 0
+    for idx, rec in enumerate(recs):
+        cls = classify_queue_record(rec)
+        prio = _CATEGORY_PRIORITY.get(cls["category"], 10)
+        if prio > best_prio:
+            best_prio = prio
+            best_cls = cls
+            best_idx = idx
+    ordered = list(recs)
+    if best_idx > 0:
+        ordered.insert(0, ordered.pop(best_idx))
+    return best_cls, ordered
+
+
+def _safe_strike_int(raw: Any, default: int = 0) -> int | None:
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return None
+    try:
+        if isinstance(raw, float) and not math.isfinite(raw):
+            return None
+        return int(raw)
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _safe_strike_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        val = float(raw)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return val
+
+
+def decay_strikes(
+    strikes: dict[str, dict[str, Any]],
+    now_ts: float,
+    decay_seconds: int = DEFAULT_STRIKE_DECAY_SECONDS,
+) -> int:
+    """Decay accumulated strikes by 1 per elapsed decay window so transient blips self-heal."""
+    if isinstance(now_ts, bool) or not math.isfinite(float(now_ts)):
+        return 0
+    window = max(1, int(decay_seconds))
+    decayed_entries = 0
+    for key in list(strikes.keys()):
+        ent = strikes.get(key)
+        if not isinstance(ent, dict):
+            del strikes[key]
+            continue
+        count = _safe_strike_int(ent.get("count"), default=0)
+        last_ts = _safe_strike_float(ent.get("last_seen_ts"))
+        if count is None or last_ts is None or count <= 0:
+            del strikes[key]
+            continue
+        elapsed = max(0.0, float(now_ts) - last_ts)
+        steps = int(elapsed // window)
+        if steps <= 0:
+            continue
+        new_count = count - steps
+        decayed_entries += 1
+        if new_count <= 0:
+            del strikes[key]
+        else:
+            ent["count"] = new_count
+            ent["last_seen_ts"] = last_ts + (steps * window)
+            prev_decayed = _safe_strike_int(ent.get("decayed_total"), default=0)
+            ent["decayed_total"] = max(0, prev_decayed or 0) + steps
+    return decayed_entries
+
+
+def record_strike(
+    strikes: dict[str, dict[str, Any]],
+    key: str,
+    category: str,
+    reason: str,
+    now_ts: float,
+    decay_seconds: int = DEFAULT_STRIKE_DECAY_SECONDS,
+) -> dict[str, Any]:
+    """Decay existing strikes for key, then record a new strike and return updated record."""
+    if key in strikes:
+        sub = {key: strikes[key]}
+        decay_strikes(sub, now_ts, decay_seconds)
+        if key not in sub:
+            strikes.pop(key, None)
+    ent = strikes.get(key)
+    cur_count = _safe_strike_int(ent.get("count"), default=0) if isinstance(ent, dict) else None
+    if not isinstance(ent, dict) or cur_count is None or cur_count < 0:
+        ent = {
+            "count": 0,
+            "first_seen_ts": float(now_ts),
+            "last_seen_ts": float(now_ts),
+            "decayed_total": 0,
+        }
+        strikes[key] = ent
+        cur_count = 0
+    ent["count"] = cur_count + 1
+    ent["last_seen_ts"] = float(now_ts)
+    ent["last_category"] = str(category)
+    ent["last_reason"] = str(reason)[:240]
+    return ent
 
 
 class SonarrClient:
@@ -671,17 +884,41 @@ def trigger_manual_import(client: SonarrClient, download_id: str, items: list[di
 def load_state(state_path: Path = DEFAULT_STATE_PATH) -> dict[str, Any]:
     try:
         if state_path.exists():
-            return json.loads(state_path.read_text(encoding="utf-8"))
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                if not isinstance(data.get("logged"), dict):
+                    data["logged"] = {}
+                if not isinstance(data.get("strikes"), dict):
+                    data["strikes"] = {}
+                return data
     except Exception:
         pass
-    return {"logged": {}}
+    return {"logged": {}, "strikes": {}}
 
 
 def save_state(state: dict[str, Any], state_path: Path = DEFAULT_STATE_PATH) -> None:
+    tmp_path: Path | None = None
     try:
         state_path.parent.mkdir(parents=True, exist_ok=True)
-        state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(state_path.parent),
+            prefix=f".{state_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(json.dumps(state, indent=2))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, state_path)
     except Exception as exc:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         log(f"WARN: failed saving state: {exc}")
 
 
@@ -787,15 +1024,42 @@ def run(
     dead_grab_min_age: int = DEFAULT_DEAD_GRAB_MIN_AGE,
     client: Any | None = None,
     now_utc: datetime.datetime | None = None,
+    json_output: bool = False,
+    strike_threshold: int = DEFAULT_STRIKE_THRESHOLD,
+    strike_decay_seconds: int = DEFAULT_STRIKE_DECAY_SECONDS,
+    escalate_stalled: bool = False,
+    report_out: dict[str, Any] | None = None,
 ) -> int:
-    """Inspect queue and resolve blocked or orphaned downloads."""
+    """Inspect queue and resolve blocked, orphaned, or stalled downloads."""
+    def _emit_log(msg: str) -> None:
+        if not json_output:
+            log(msg)
+
     if client is None:
         key = resolve_api_key(api_key=api_key, config_xml=config_xml)
         client = SonarrClient(key, base_url=base_url)
 
+    now_dt = now_utc or datetime.datetime.now(datetime.timezone.utc)
+    now_ts = now_dt.timestamp()
+    eff_threshold = max(1, int(strike_threshold))
+    eff_decay = max(1, int(strike_decay_seconds))
+
     try:
         queue = client.get("/queue?page=1&pageSize=200&includeUnknownSeriesItems=true&includeSeries=true&includeEpisode=true")
     except urllib.error.URLError as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
+        if json_output:
+            err_rep = {
+                "version": VERSION,
+                "ok": False,
+                "dry_run": dry_run,
+                "error": f"cannot reach Sonarr API: {exc}",
+            }
+            if report_out is not None:
+                report_out.update(err_rep)
+            print(json.dumps(err_rep, indent=2), flush=True)
+            return 1 if dry_run else 0
         if dry_run:
             log(f"ERROR: cannot reach Sonarr API: {exc}")
             return 1
@@ -806,38 +1070,123 @@ def run(
     single_file_groups: dict[str, list[dict[str, Any]]] = {}
     orphan_groups: dict[str, list[dict[str, Any]]] = {}
     mismatch_groups: dict[str, list[dict[str, Any]]] = {}
-    for rec in records:
-        if rec.get("status") != "completed":
-            continue
-        msgs = extract_queue_messages(rec)
-        dl_id = rec.get("downloadId")
-        if not dl_id:
-            continue
-        if ID_MATCH_MSG in msgs:
-            blocked_groups.setdefault(dl_id, []).append(rec)
-        elif SINGLE_FILE_SEASON_MSG in msgs:
-            single_file_groups.setdefault(dl_id, []).append(rec)
-        elif rec.get("trackedDownloadState") == "importPending" and NO_FILES_ELIGIBLE_MSG in msgs:
-            orphan_groups.setdefault(dl_id, []).append(rec)
-        elif SERIES_MISMATCH_MSG in msgs and not rec.get("seriesId"):
-            mismatch_groups.setdefault(dl_id, []).append(rec)
+    classified_other_groups: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
+    all_classified_counts: dict[str, int] = {}
 
-    if not blocked_groups and not single_file_groups and not orphan_groups and not mismatch_groups:
+    records_by_dl_id: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        dl_id = str(rec.get("downloadId") or "").strip()
+        if not dl_id:
+            cls = classify_queue_record(rec)
+            cat = cls["category"]
+            if cat != "healthy":
+                all_classified_counts[cat] = all_classified_counts.get(cat, 0) + 1
+            continue
+        records_by_dl_id.setdefault(dl_id, []).append(rec)
+
+    for dl_id, dl_recs in records_by_dl_id.items():
+        cls, ordered_recs = _pick_group_classification(dl_recs)
+        cat = cls["category"]
+        if cat == "healthy":
+            continue
+        if cat == "id_only_match":
+            blocked_groups[dl_id] = ordered_recs
+        elif cat == "single_file_season":
+            single_file_groups[dl_id] = ordered_recs
+        elif cat == "no_eligible_files":
+            orphan_groups[dl_id] = ordered_recs
+        elif cat == "series_mismatch":
+            mismatch_groups[dl_id] = ordered_recs
+        else:
+            classified_other_groups[dl_id] = (cls, ordered_recs)
+
+    state = load_state(state_path)
+    logged_state: dict[str, str] = state.setdefault("logged", {})
+    strikes_state: dict[str, dict[str, Any]] = state.setdefault("strikes", {})
+    decayed_count = decay_strikes(strikes_state, now_ts, eff_decay)
+
+    report_items: list[dict[str, Any]] = []
+    action_counts: dict[str, int] = {}
+    category_counts: dict[str, int] = dict(all_classified_counts)
+
+    def _record_item(
+        *,
+        dl_id: str,
+        first: dict[str, Any],
+        category: str,
+        severity: str,
+        transient: bool,
+        action: str,
+        reason: str,
+        record_count: int,
+        series_title: str = "",
+        strikes: int = 0,
+    ) -> None:
+        category_counts[category] = category_counts.get(category, 0) + 1
+        action_counts[action] = action_counts.get(action, 0) + 1
+        report_items.append(
+            {
+                "download_id": dl_id,
+                "title": str(first.get("title") or ""),
+                "series_id": first.get("seriesId") or (first.get("series") or {}).get("id"),
+                "series_title": series_title or str((first.get("series") or {}).get("title") or ""),
+                "category": category,
+                "severity": severity,
+                "transient": transient,
+                "action": action,
+                "reason": reason,
+                "strikes": strikes,
+                "record_count": record_count,
+            }
+        )
+
+    def _finalize_report(exit_code: int) -> int:
+        if not dry_run:
+            save_state(state, state_path)
+        summary = {
+            "version": VERSION,
+            "ok": exit_code == 0,
+            "dry_run": dry_run,
+            "timestamp": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "total_queue_records": len(records),
+            "total_groups": len(report_items),
+            "counts_by_category": category_counts,
+            "counts_by_action": action_counts,
+            "strikes": {
+                "threshold": eff_threshold,
+                "decay_seconds": eff_decay,
+                "decayed_entries": decayed_count,
+                "active_tracked": len(strikes_state),
+            },
+            "items": report_items,
+        }
+        if report_out is not None:
+            report_out.update(summary)
+        if json_output:
+            print(json.dumps(summary, indent=2), flush=True)
+        return exit_code
+
+    if (
+        not blocked_groups
+        and not single_file_groups
+        and not orphan_groups
+        and not mismatch_groups
+        and not classified_other_groups
+    ):
         if dry_run:
-            log("No blocked or orphaned downloads found in queue.")
-        return 0
+            _emit_log("No blocked, stalled, or orphaned downloads found in queue.")
+        return _finalize_report(0)
 
     all_series = client.get("/series")
     series_by_id = {s["id"]: s for s in all_series}
     parse_cache: dict[str, dict[str, Any]] = {}
-    state = load_state(state_path)
-    logged_state: dict[str, str] = state.setdefault("logged", {})
 
     active_ids = (
         set(blocked_groups.keys())
         | set(single_file_groups.keys())
         | set(orphan_groups.keys())
         | set(mismatch_groups.keys())
+        | set(classified_other_groups.keys())
     )
     for k in list(logged_state.keys()):
         if k not in active_ids:
@@ -849,9 +1198,19 @@ def run(
         series_id = first.get("seriesId") or (first.get("series") or {}).get("id")
         if not series_id or series_id not in series_by_id:
             if dry_run or logged_state.get(dl_id) != "no_series":
-                log(f"SKIP [{dl_id}] '{first.get('title')}': no matching seriesId in queue record")
+                _emit_log(f"SKIP [{dl_id}] '{first.get('title')}': no matching seriesId in queue record")
                 if not dry_run:
                     logged_state[dl_id] = "no_series"
+            _record_item(
+                dl_id=dl_id,
+                first=first,
+                category="id_only_match",
+                severity="blocked",
+                transient=False,
+                action="SKIP",
+                reason="no matching seriesId in queue record",
+                record_count=len(recs),
+            )
             continue
 
         series = series_by_id[series_id]
@@ -870,11 +1229,22 @@ def run(
 
         if decision == "AUTO_IMPORT":
             if dry_run:
-                log(f"DRY-RUN AUTO_IMPORT [{dl_id}] '{first.get('title')}': {reason}")
+                _emit_log(f"DRY-RUN AUTO_IMPORT [{dl_id}] '{first.get('title')}': {reason}")
+                _record_item(
+                    dl_id=dl_id,
+                    first=first,
+                    category="id_only_match",
+                    severity="actionable",
+                    transient=False,
+                    action="AUTO_IMPORT",
+                    reason=reason,
+                    record_count=len(recs),
+                    series_title=series["title"],
+                )
                 continue
             ok, msg = trigger_manual_import(client, dl_id, eligible)
             if ok:
-                log(f"IMPORTED [{dl_id}] '{first.get('title')}': {reason} ({msg})")
+                _emit_log(f"IMPORTED [{dl_id}] '{first.get('title')}': {reason} ({msg})")
                 time.sleep(2)
                 q_after = client.get("/queue?page=1&pageSize=200&includeUnknownSeriesItems=true")
                 rem = [r for r in (q_after.get("records") or []) if r.get("downloadId") == dl_id]
@@ -883,56 +1253,150 @@ def run(
                     if not mi_after:
                         try:
                             client.delete(f"/queue/{rem[0]['id']}?removeFromClient=true&blocklist=false")
-                            log(f"CLEANED remaining empty queue item #{rem[0]['id']} for [{dl_id}]")
+                            _emit_log(f"CLEANED remaining empty queue item #{rem[0]['id']} for [{dl_id}]")
                         except urllib.error.HTTPError as exc:
+                            exc.close()
                             if exc.code != 404:
-                                log(f"WARN: cleanup queue #{rem[0]['id']} failed: {exc}")
+                                _emit_log(f"WARN: cleanup queue #{rem[0]['id']} failed: {exc}")
                 logged_state.pop(dl_id, None)
+                strikes_state.pop(dl_id, None)
+                _record_item(
+                    dl_id=dl_id,
+                    first=first,
+                    category="id_only_match",
+                    severity="actionable",
+                    transient=False,
+                    action="IMPORTED",
+                    reason=f"{reason} ({msg})",
+                    record_count=len(recs),
+                    series_title=series["title"],
+                )
             else:
-                log(f"ERROR importing [{dl_id}] '{first.get('title')}': {msg}")
+                _emit_log(f"ERROR importing [{dl_id}] '{first.get('title')}': {msg}")
                 exit_code = 1
+                _record_item(
+                    dl_id=dl_id,
+                    first=first,
+                    category="id_only_match",
+                    severity="blocked",
+                    transient=True,
+                    action="ERROR",
+                    reason=msg,
+                    record_count=len(recs),
+                    series_title=series["title"],
+                )
 
         elif decision == "WRONG_SHOW":
             if dry_run:
-                log(f"DRY-RUN BLOCKLIST_WRONG_SHOW [{dl_id}] '{first.get('title')}': {reason}")
+                _emit_log(f"DRY-RUN BLOCKLIST_WRONG_SHOW [{dl_id}] '{first.get('title')}': {reason}")
+                _record_item(
+                    dl_id=dl_id,
+                    first=first,
+                    category="id_only_match",
+                    severity="actionable",
+                    transient=False,
+                    action="BLOCKLIST_WRONG_SHOW",
+                    reason=reason,
+                    record_count=len(recs),
+                    series_title=series["title"],
+                )
                 continue
             try:
                 client.delete(f"/queue/{first['id']}?removeFromClient=true&blocklist=true")
                 trigger_research(client, series_id, recs)
-                log(f"BLOCKLISTED wrong show [{dl_id}] '{first.get('title')}': {reason}; triggered re-search")
+                _emit_log(f"BLOCKLISTED wrong show [{dl_id}] '{first.get('title')}': {reason}; triggered re-search")
                 logged_state.pop(dl_id, None)
+                strikes_state.pop(dl_id, None)
+                _record_item(
+                    dl_id=dl_id,
+                    first=first,
+                    category="id_only_match",
+                    severity="actionable",
+                    transient=False,
+                    action="BLOCKLISTED_WRONG_SHOW",
+                    reason=reason,
+                    record_count=len(recs),
+                    series_title=series["title"],
+                )
             except Exception as exc:
-                log(f"ERROR blocklisting [{dl_id}] '{first.get('title')}': {exc}")
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
+                _emit_log(f"ERROR blocklisting [{dl_id}] '{first.get('title')}': {exc}")
                 exit_code = 1
+                _record_item(
+                    dl_id=dl_id,
+                    first=first,
+                    category="id_only_match",
+                    severity="actionable",
+                    transient=True,
+                    action="ERROR",
+                    reason=str(exc),
+                    record_count=len(recs),
+                    series_title=series["title"],
+                )
 
         else:
             state_sig = f"AMBIGUOUS:{reason}"
             if dry_run or logged_state.get(dl_id) != state_sig:
                 prefix = "DRY-RUN " if dry_run else ""
-                log(f"{prefix}SKIP [{dl_id}] '{first.get('title')}' for '{series['title']}': {reason}")
+                _emit_log(f"{prefix}SKIP [{dl_id}] '{first.get('title')}' for '{series['title']}': {reason}")
                 if not dry_run:
                     logged_state[dl_id] = state_sig
+            _record_item(
+                dl_id=dl_id,
+                first=first,
+                category="id_only_match",
+                severity="blocked",
+                transient=False,
+                action="AMBIGUOUS",
+                reason=reason,
+                record_count=len(recs),
+                series_title=series["title"],
+            )
 
     for dl_id, recs in orphan_groups.items():
         first = recs[0]
         series_id = first.get("seriesId") or (first.get("series") or {}).get("id")
+        s_title = series_by_id[series_id]["title"] if series_id in series_by_id else ""
         is_orphan, why = is_orphaned_partial_pack(
             client,
             dl_id,
             first.get("outputPath") or "",
             min_age_seconds=orphan_min_age,
             dead_grab_min_age=dead_grab_min_age,
-            now_utc=now_utc,
+            now_utc=now_dt,
             path_maps=path_maps,
         )
         if not is_orphan:
             if dry_run:
-                log(f"DRY-RUN SKIP_ORPHAN [{dl_id}] '{first.get('title')}': {why}")
+                _emit_log(f"DRY-RUN SKIP_ORPHAN [{dl_id}] '{first.get('title')}': {why}")
+            _record_item(
+                dl_id=dl_id,
+                first=first,
+                category="no_eligible_files",
+                severity="transient",
+                transient=True,
+                action="SKIP_ORPHAN",
+                reason=why,
+                record_count=len(recs),
+                series_title=s_title,
+            )
             continue
         blocklist = should_blocklist_orphan(recs)
         blocklist_str = "true" if blocklist else "false"
         if dry_run:
-            log(f"DRY-RUN CLEAN_PARTIAL_PACK [{dl_id}] '{first.get('title')}': {why} (blocklist={blocklist_str})")
+            _emit_log(f"DRY-RUN CLEAN_PARTIAL_PACK [{dl_id}] '{first.get('title')}': {why} (blocklist={blocklist_str})")
+            _record_item(
+                dl_id=dl_id,
+                first=first,
+                category="no_eligible_files",
+                severity="actionable",
+                transient=False,
+                action="CLEAN_PARTIAL_PACK",
+                reason=f"{why} (blocklist={blocklist_str})",
+                record_count=len(recs),
+                series_title=s_title,
+            )
             continue
         try:
             client.delete(f"/queue/{first['id']}?removeFromClient=true&blocklist={blocklist_str}")
@@ -940,9 +1404,13 @@ def run(
             if out_path:
                 host_dir = Path(map_container_path(out_path, path_maps))
                 try:
+                    resolved_host_dir = host_dir.resolve()
                     if (
                         host_dir.is_dir()
-                        and len(host_dir.parts) >= 2
+                        and not host_dir.is_symlink()
+                        and not host_dir.is_mount()
+                        and not resolved_host_dir.is_mount()
+                        and len(resolved_host_dir.parts) >= 3
                         and not find_non_sample_videos(host_dir, min_bytes=MIN_DEAD_VIDEO_BYTES)
                     ):
                         shutil.rmtree(host_dir, ignore_errors=True)
@@ -951,11 +1419,36 @@ def run(
             if blocklist and series_id and series_id in series_by_id:
                 trigger_research(client, series_id, recs)
             action_note = "triggered re-search" if blocklist else "no missing episodes (blocklist=false)"
-            log(f"CLEANED orphaned partial pack [{dl_id}] '{first.get('title')}': {why}; {action_note}")
+            _emit_log(f"CLEANED orphaned partial pack [{dl_id}] '{first.get('title')}': {why}; {action_note}")
             logged_state.pop(dl_id, None)
+            strikes_state.pop(dl_id, None)
+            _record_item(
+                dl_id=dl_id,
+                first=first,
+                category="no_eligible_files",
+                severity="actionable",
+                transient=False,
+                action="CLEANED_PARTIAL_PACK",
+                reason=f"{why}; {action_note}",
+                record_count=len(recs),
+                series_title=s_title,
+            )
         except Exception as exc:
-            log(f"ERROR cleaning partial pack [{dl_id}] '{first.get('title')}': {exc}")
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+            _emit_log(f"ERROR cleaning partial pack [{dl_id}] '{first.get('title')}': {exc}")
             exit_code = 1
+            _record_item(
+                dl_id=dl_id,
+                first=first,
+                category="no_eligible_files",
+                severity="actionable",
+                transient=True,
+                action="ERROR",
+                reason=str(exc),
+                record_count=len(recs),
+                series_title=s_title,
+            )
 
     for dl_id, recs in single_file_groups.items():
         first = recs[0]
@@ -973,35 +1466,174 @@ def run(
             path_maps=path_maps,
         )
         if not is_mismatch:
+            _record_item(
+                dl_id=dl_id,
+                first=first,
+                category="single_file_season",
+                severity="blocked",
+                transient=False,
+                action="AMBIGUOUS",
+                reason=SINGLE_FILE_SEASON_MSG,
+                record_count=len(recs),
+                series_title=series["title"],
+            )
             continue
         if dry_run:
-            log(f"DRY-RUN BLOCKLIST_SINGLE_FILE_MISMATCH [{dl_id}] '{first.get('title')}': {mismatch_why}")
+            _emit_log(f"DRY-RUN BLOCKLIST_SINGLE_FILE_MISMATCH [{dl_id}] '{first.get('title')}': {mismatch_why}")
+            _record_item(
+                dl_id=dl_id,
+                first=first,
+                category="single_file_season",
+                severity="actionable",
+                transient=False,
+                action="BLOCKLIST_SINGLE_FILE_MISMATCH",
+                reason=mismatch_why,
+                record_count=len(recs),
+                series_title=series["title"],
+            )
             continue
         try:
             client.delete(f"/queue/{first['id']}?removeFromClient=true&blocklist=true")
             trigger_research(client, series_id, recs)
-            log(f"BLOCKLISTED single-file mismatch [{dl_id}] '{first.get('title')}': {mismatch_why}; triggered re-search")
+            _emit_log(f"BLOCKLISTED single-file mismatch [{dl_id}] '{first.get('title')}': {mismatch_why}; triggered re-search")
             logged_state.pop(dl_id, None)
+            strikes_state.pop(dl_id, None)
+            _record_item(
+                dl_id=dl_id,
+                first=first,
+                category="single_file_season",
+                severity="actionable",
+                transient=False,
+                action="BLOCKLISTED_SINGLE_FILE_MISMATCH",
+                reason=mismatch_why,
+                record_count=len(recs),
+                series_title=series["title"],
+            )
         except Exception as exc:
-            log(f"ERROR blocklisting single-file mismatch [{dl_id}] '{first.get('title')}': {exc}")
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()
+            _emit_log(f"ERROR blocklisting single-file mismatch [{dl_id}] '{first.get('title')}': {exc}")
             exit_code = 1
+            _record_item(
+                dl_id=dl_id,
+                first=first,
+                category="single_file_season",
+                severity="actionable",
+                transient=True,
+                action="ERROR",
+                reason=str(exc),
+                record_count=len(recs),
+                series_title=series["title"],
+            )
 
     for dl_id, recs in mismatch_groups.items():
         first = recs[0]
         state_sig = "SERIES_MISMATCH_NO_SERIES"
         if dry_run or logged_state.get(dl_id) != state_sig:
             prefix = "DRY-RUN " if dry_run else ""
-            log(f"{prefix}SKIP [{dl_id}] '{first.get('title')}': series not in Sonarr (deleted or unmatched)")
+            _emit_log(f"{prefix}SKIP [{dl_id}] '{first.get('title')}': series not in Sonarr (deleted or unmatched)")
             if not dry_run:
                 logged_state[dl_id] = state_sig
+        _record_item(
+            dl_id=dl_id,
+            first=first,
+            category="series_mismatch",
+            severity="blocked",
+            transient=False,
+            action="SKIP",
+            reason="series not in Sonarr (deleted or unmatched)",
+            record_count=len(recs),
+        )
 
-    if not dry_run:
-        save_state(state, state_path)
-    return exit_code
+    for dl_id, (cls, recs) in classified_other_groups.items():
+        first = recs[0]
+        series_id = first.get("seriesId") or (first.get("series") or {}).get("id")
+        s_title = series_by_id[series_id]["title"] if series_id in series_by_id else ""
+        cat = cls["category"]
+        reason = cls["reason"]
+        if cls["transient"]:
+            existing_strikes = max(0, _safe_strike_int((strikes_state.get(dl_id) or {}).get("count"), default=0) or 0)
+            if dry_run:
+                projected = existing_strikes + 1
+            else:
+                st_ent = record_strike(strikes_state, dl_id, cat, reason, now_ts, eff_decay)
+                projected = int(st_ent["count"])
+            if projected < eff_threshold:
+                act = "STRIKE_WAIT"
+                if dry_run or logged_state.get(dl_id) != f"{act}:{projected}":
+                    prefix = "DRY-RUN " if dry_run else ""
+                    _emit_log(
+                        f"{prefix}STRIKE_WAIT ({projected}/{eff_threshold}) [{dl_id}] '{first.get('title')}' "
+                        f"[{cat}]: {reason}"
+                    )
+                    if not dry_run:
+                        logged_state[dl_id] = f"{act}:{projected}"
+            else:
+                if escalate_stalled and not dry_run:
+                    try:
+                        client.delete(f"/queue/{first['id']}?removeFromClient=true&blocklist=true")
+                        if series_id and series_id in series_by_id:
+                            trigger_research(client, series_id, recs)
+                        _emit_log(
+                            f"BLOCKLISTED stalled release ({projected}/{eff_threshold} strikes) [{dl_id}] "
+                            f"'{first.get('title')}' [{cat}]: {reason}; triggered re-search"
+                        )
+                        strikes_state.pop(dl_id, None)
+                        logged_state.pop(dl_id, None)
+                        act = "BLOCKLISTED_STALLED"
+                    except Exception as exc:
+                        if isinstance(exc, urllib.error.HTTPError):
+                            exc.close()
+                        _emit_log(f"ERROR escalating stalled [{dl_id}] '{first.get('title')}': {exc}")
+                        exit_code = 1
+                        act = "ERROR"
+                else:
+                    act = "STALLED_ESCALATE" if escalate_stalled else "STALLED_THRESHOLD_REACHED"
+                    if dry_run or logged_state.get(dl_id) != f"{act}:{projected}":
+                        prefix = "DRY-RUN " if dry_run else ""
+                        _emit_log(
+                            f"{prefix}{act} ({projected}/{eff_threshold}) [{dl_id}] '{first.get('title')}' "
+                            f"[{cat}]: {reason}"
+                        )
+                        if not dry_run:
+                            logged_state[dl_id] = f"{act}:{projected}"
+            _record_item(
+                dl_id=dl_id,
+                first=first,
+                category=cat,
+                severity=cls["severity"],
+                transient=True,
+                action=act,
+                reason=reason,
+                record_count=len(recs),
+                series_title=s_title,
+                strikes=projected,
+            )
+        else:
+            state_sig = f"CLASSIFIED:{cat}:{reason}"
+            if dry_run or logged_state.get(dl_id) != state_sig:
+                prefix = "DRY-RUN " if dry_run else ""
+                _emit_log(f"{prefix}REPORT [{dl_id}] '{first.get('title')}' [{cat}]: {reason}")
+                if not dry_run:
+                    logged_state[dl_id] = state_sig
+            _record_item(
+                dl_id=dl_id,
+                first=first,
+                category=cat,
+                severity=cls["severity"],
+                transient=False,
+                action="CLASSIFIED_ONLY",
+                reason=reason,
+                record_count=len(recs),
+                series_title=s_title,
+            )
+
+    return _finalize_report(exit_code)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Resolve Sonarr queue items blocked by ID-only matching.")
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Resolve Sonarr queue items blocked by ID-only matching, orphaned packs, or stalled downloads.")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     add_sonarr_connection_args(parser)
     parser.add_argument(
         "--path-map",
@@ -1034,18 +1666,78 @@ def main() -> int:
         default=DEFAULT_DEAD_GRAB_MIN_AGE,
         help="Minimum seconds after grab before cleaning par2/non-video downloads with zero video/archive files (default: %(default)s)",
     )
+    parser.add_argument(
+        "--strike-threshold",
+        type=int,
+        default=DEFAULT_STRIKE_THRESHOLD,
+        help="Strikes required before escalating a transient stalled download (env: SONARR_STRIKE_THRESHOLD, default: %(default)s)",
+    )
+    parser.add_argument(
+        "--strike-decay-seconds",
+        type=int,
+        default=DEFAULT_STRIKE_DECAY_SECONDS,
+        help="Seconds per 1-strike decay window so transient indexer blips self-heal (env: SONARR_STRIKE_DECAY_SECONDS, default: %(default)s)",
+    )
+    parser.add_argument(
+        "--escalate-stalled",
+        action="store_true",
+        help="When a stalled release reaches --strike-threshold in live mode, remove+blocklist it and trigger re-search",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Inspect and log planned actions without mutating.")
-    args = parser.parse_args()
+    parser.add_argument("--json", dest="json_output", action="store_true", help="Emit structured JSON summary report to stdout.")
+    return parser
 
-    base_url, api_key = resolve_connection(args)
-    path_maps = parse_path_maps(args.path_map)
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    def _cli_fail(msg: str) -> int:
+        if args.json_output:
+            print(
+                json.dumps(
+                    {"version": VERSION, "ok": False, "dry_run": bool(args.dry_run), "error": msg},
+                    indent=2,
+                ),
+                flush=True,
+            )
+            return 2
+        parser.error(msg)
+        return 2
+
+    if args.strike_threshold < 1:
+        return _cli_fail("--strike-threshold must be >= 1.")
+    if args.strike_decay_seconds < 1:
+        return _cli_fail("--strike-decay-seconds must be >= 1.")
+    if args.orphan_min_age < 1:
+        return _cli_fail("--orphan-min-age must be >= 1.")
+    if args.dead_grab_min_age < 1:
+        return _cli_fail("--dead-grab-min-age must be >= 1.")
+
+    try:
+        base_url, api_key = resolve_connection(args)
+        path_maps = parse_path_maps(args.path_map)
+    except (RuntimeError, ValueError, OSError, ET.ParseError) as exc:
+        if args.json_output:
+            print(
+                json.dumps(
+                    {"version": VERSION, "ok": False, "dry_run": bool(args.dry_run), "error": str(exc)},
+                    indent=2,
+                ),
+                flush=True,
+            )
+            return 2
+        print(f"ERROR: {exc}", file=sys.stderr, flush=True)
+        return 2
 
     args.lock_file.parent.mkdir(parents=True, exist_ok=True)
     with open(args.lock_file, "w", encoding="utf-8") as lock_fh:
         try:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            if args.dry_run:
+            if args.json_output:
+                print(json.dumps({"version": VERSION, "ok": True, "skipped": "lock_busy"}, indent=2), flush=True)
+            elif args.dry_run:
                 log("Another instance is already running.")
             return 0
         return run(
@@ -1056,6 +1748,10 @@ def main() -> int:
             state_path=args.state_file,
             orphan_min_age=args.orphan_min_age,
             dead_grab_min_age=args.dead_grab_min_age,
+            json_output=bool(args.json_output),
+            strike_threshold=args.strike_threshold,
+            strike_decay_seconds=args.strike_decay_seconds,
+            escalate_stalled=bool(args.escalate_stalled),
         )
 
 
